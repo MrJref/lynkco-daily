@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 import importlib.util
 from dataclasses import dataclass
 from pathlib import Path
@@ -108,6 +109,9 @@ APP_CODE = normalize_config_value(os.getenv("LYNKCO_APP_CODE", ""))
 CA_KEY = normalize_config_value(os.getenv("LYNKCO_CA_KEY", ""))
 CA_SECRET = normalize_config_value(os.getenv("LYNKCO_CA_SECRET", "")).encode("utf-8")
 SIGN_HEADERS = "X-Ca-Key,X-Ca-Timestamp,X-Ca-Nonce,X-Ca-Signature-Method"
+NATIVE_CA_KEY = "203760416"
+NATIVE_CA_SECRET = b"e1msl9aqd101gfcjpo873hrs5jg752og"
+NATIVE_APP_CODE = "SWGeelyCode"
 DEFAULT_TOKEN_FILE = APP_ROOT / "lynkco_token.json"
 DEFAULT_DEVICE_FILE = APP_ROOT / "lynkco_device.json"
 TOKEN_CACHE_KEYS = ("token", "refreshToken", "accountName")
@@ -192,6 +196,29 @@ def build_signature_headers(method: str, path: str, headers: dict[str, str], dat
         "Accept": accept,
         "Content-Type": content_type,
     }
+
+
+def build_native_sign_headers(path: str, token: str, body: bytes) -> dict[str, str]:
+    content_type = "application/json; charset=utf-8"
+    content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode("ascii") if body else ""
+    signed_headers = {
+        "x-ca-appcode": NATIVE_APP_CODE,
+        "x-ca-key": NATIVE_CA_KEY,
+        "x-ca-nonce": uuid.uuid4().hex,
+        "x-ca-timestamp": str(int(time.time() * 1000)),
+        "token": token,
+    }
+    names = sorted(signed_headers)
+    canonical = "\n".join([
+        "POST", content_type, content_md5, content_type, "",
+        "\n".join(f"{name}:{signed_headers[name]}" for name in names), path,
+    ])
+    signature = base64.b64encode(hmac.new(NATIVE_CA_SECRET, canonical.encode("utf-8"), hashlib.sha256).digest()).decode("ascii")
+    headers = {**signed_headers, "accept": content_type, "content-type": content_type,
+               "x-ca-signature": signature, "x-ca-signature-headers": ",".join(names)}
+    if content_md5:
+        headers["content-md5"] = content_md5
+    return headers
 
 
 def mask_secret(value: str, keep: int = 6) -> str:
@@ -606,23 +633,26 @@ class LynkClient:
         data: dict[str, Any] | None = None,
         token_required: bool = True,
         extra_headers: dict[str, str] | None = None,
+        native_sign: bool = False,
     ) -> dict[str, Any]:
-        if not APP_CODE:
+        if not native_sign and not APP_CODE:
             raise RuntimeError("missing LYNKCO_APP_CODE")
 
-        headers = {
-            "Content-Type": "application/json",
-            "Authorization": f"APPCODE {APP_CODE}",
-        }
-        if token_required:
-            headers["token"] = self.token
-        if extra_headers:
-            headers.update(extra_headers)
-
-        headers.update(build_signature_headers(method, path, headers, data))
         body = None
         if method.upper() in {"POST", "PUT", "PATCH"}:
             body = json.dumps(data or {}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if native_sign:
+            headers = build_native_sign_headers(path, self.token, body or b"")
+        else:
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"APPCODE {APP_CODE}",
+            }
+            if token_required:
+                headers["token"] = self.token
+            if extra_headers:
+                headers.update(extra_headers)
+            headers.update(build_signature_headers(method, path, headers, data))
 
         url = self.api_base.rstrip("/") + path
         if self.verbose:
@@ -696,7 +726,7 @@ class LynkClient:
         raise RuntimeError("refresh token failed:\n" + "\n".join(errors[-4:]))
 
     def sign_in(self) -> dict[str, Any]:
-        return self.request("POST", "/up/api/v1/user/sign", {})
+        return self.request("POST", "/up/api/v1/user/sign/upgrade", {}, native_sign=True)
 
     def sign_summary(self) -> dict[str, Any]:
         return self.request("GET", "/up/api/v1/userReward/getContinueDaysAndSignCard")
